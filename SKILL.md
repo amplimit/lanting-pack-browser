@@ -83,10 +83,11 @@ maintained command docs.
 
 ## Which browser
 
-This pack installs Playwright's own Chromium build and nothing else.
-`playwright-cli open` gets the pack's config, which names it. Don't pass
-`--browser` (its values, chrome, msedge, firefox and webkit, are not
-installed). If you pass your own `--config`, or your current directory
+This pack installs Playwright's headless Chromium
+(`chromium-headless-shell`) and nothing else. `playwright-cli open` gets
+the pack's config, which names it. Don't pass `--browser` (its values,
+chrome, msedge, firefox and webkit, are not installed) or `--headed`
+(there is no display, and the headed Chromium build is not installed). If you pass your own `--config`, or your current directory
 has a `.playwright/cli.config.json`, that config replaces the pack's: put
 `"browser": {"browserName": "chromium"}` in it.
 
@@ -120,8 +121,9 @@ has a `.playwright/cli.config.json`, that config replaces the pack's: put
 |----------------------------------------------------|---------------------------------------------|-----|
 | `playwright-cli: command not found`                | Pack isn't installed on this host          | Tell the user to run lanting-pack-browser's `setup.sh` |
 | `Chromium distribution 'chrome' is not found at /opt/google/chrome/chrome` | `open` ran without the pack's config: your own `--config` or `.playwright/cli.config.json` lacks `browserName`, you passed `--browser chrome`, or the install predates the config | Fix or drop your config and `--browser`; otherwise tell the user to re-run lanting-pack-browser's `setup.sh` |
+| `Host system is missing dependencies to run browsers` | Chromium's system libraries are not installed on the host | Tell the user to re-run lanting-pack-browser's `setup.sh` without `LANTING_PACK_SKIP_DEPS` |
 | `Browser closed unexpectedly` immediately on open  | No `/dev/shm` in the agent namespace, the agent's memory limit, or `"chromiumSandbox": true` in a config (Chromium refuses its sandbox as root) | Tell the user: the pack's README step 2 covers `/dev/shm` and the memory limit |
-| `Executable doesn't exist at .../chromium...`      | `setup.sh`'s `install-browser chromium` step didn't finish, or `PLAYWRIGHT_BROWSERS_PATH` points elsewhere | Tell the user to re-run setup.sh with PLAYWRIGHT_BROWSERS_PATH unset |
+| `Executable doesn't exist at .../chromium...`      | You passed `--headed` (only the headless build is installed), `setup.sh`'s `install-browser` step didn't finish, or `PLAYWRIGHT_BROWSERS_PATH` points elsewhere | Drop `--headed`; otherwise tell the user to re-run setup.sh with PLAYWRIGHT_BROWSERS_PATH unset |
 
 For everything else, the canonical SKILL.md's error table covers more.
 
