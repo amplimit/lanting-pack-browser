@@ -89,7 +89,9 @@ install_playwright_cli() {
   }
 }
 JSON
-    "$PREFIX/node/bin/npm" install --omit=dev --no-fund --no-audit --silent
+    # npm starts with `#!/usr/bin/env node`: the node just installed in
+    # $PREFIX/node is not on PATH on a host that had none.
+    PATH="$PREFIX/node/bin:$PATH" "$PREFIX/node/bin/npm" install --omit=dev --no-fund --no-audit --silent
 
     # Without a config, @playwright/cli opens the "chrome" channel
     # (/opt/google/chrome), which this pack does not install. This config
