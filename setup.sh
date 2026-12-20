@@ -72,6 +72,10 @@ install_node() {
     log "node $("$PREFIX/node/bin/node" -v) installed at $PREFIX/node"
 }
 
+installed_browsers() {
+    find "$PREFIX/playwright-cli/.browsers" -mindepth 1 -maxdepth 1 -type d -printf '%f ' 2>/dev/null || true
+}
+
 install_playwright_cli() {
     log "installing @playwright/cli ($PLAYWRIGHT_CLI_VERSION) into $PREFIX/playwright-cli"
     mkdir -p "$PREFIX/playwright-cli"
@@ -101,47 +105,40 @@ JSON
     # Stable launcher. Resolves to @playwright/cli's actual entry
     # (playwright-cli.js at the package root, NOT dist/cli.js — the package
     # ships the script directly). Pins PLAYWRIGHT_BROWSERS_PATH next to the
-    # install so the chromium download lands beside the cli, not in the
+    # install so the browser download lands beside the cli, not in the
     # calling user's $HOME cache. Turns off the CLI's update notice: the
     # version is pinned here, and agents cannot `npm install -g` over it.
-    # Passes cli.config.json to `open` (the only command that accepts
-    # --config), unless the caller names a config or the current directory
-    # has its own .playwright/cli.config.json.
+    # Names cli.config.json in PLAYWRIGHT_MCP_CONFIG, which `open` and
+    # `attach` read (the browser daemon they start inherits it). A config
+    # given with --config, or a .playwright/cli.config.json in the current
+    # directory, takes precedence over it.
     {
         printf '#!/usr/bin/env bash\n'
         printf 'node=%q\n' "$PREFIX/node/bin/node"
         cat <<'SH'
 here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-$here/.browsers}"
+export PLAYWRIGHT_MCP_CONFIG="${PLAYWRIGHT_MCP_CONFIG:-$here/cli.config.json}"
 export NO_UPDATE_NOTIFIER="${NO_UPDATE_NOTIFIER:-1}"
-
-command=""
-config_named=0
-skip=0
-for arg in "$@"; do
-    if [ "$skip" -eq 1 ]; then
-        skip=0
-        continue
-    fi
-    case "$arg" in
-        --config) config_named=1; skip=1 ;;
-        --config=*) config_named=1 ;;
-        -s|--session) skip=1 ;;
-        -*) ;;
-        *) if [ -z "$command" ]; then command="$arg"; fi ;;
-    esac
-done
-if [ "$command" = open ] && [ "$config_named" -eq 0 ] && [ ! -f .playwright/cli.config.json ]; then
-    set -- --config "$here/cli.config.json" "$@"
-fi
 exec "$node" "$here/node_modules/@playwright/cli/playwright-cli.js" "$@"
 SH
     } > "$PREFIX/playwright-cli/playwright-cli"
     chmod +x "$PREFIX/playwright-cli/playwright-cli"
 
-    log "downloading Playwright's bundled chromium (~115 MB)"
-    "$PREFIX/playwright-cli/playwright-cli" install-browser chromium >/dev/null
-    log "chromium-headless-shell installed under $PREFIX/playwright-cli/.browsers"
+    # playwright-cli runs the browser headless, and Playwright drives
+    # chromium-headless-shell for headless Chromium, so the full Chromium
+    # build is not installed. --with-deps installs the system libraries it
+    # needs (libnss3, libgbm1, ...) with apt-get; on hosts without apt-get,
+    # install them yourself and set LANTING_PACK_SKIP_DEPS=1.
+    local deps=(--with-deps)
+    if [ "${LANTING_PACK_SKIP_DEPS:-0}" = 1 ]; then
+        deps=()
+        log "installing chromium-headless-shell and ffmpeg (system libraries skipped)"
+    else
+        log "installing chromium-headless-shell, ffmpeg and their system libraries"
+    fi
+    "$PREFIX/playwright-cli/playwright-cli" install-browser "${deps[@]}" --only-shell chromium >/dev/null
+    log "installed under $PREFIX/playwright-cli/.browsers: $(installed_browsers)"
 
     # Put the launcher on PATH. Agents see /usr/local/bin, but the link
     # points into $PREFIX/playwright-cli, so the gateway config still has
@@ -157,7 +154,7 @@ verify() {
     cli_version="$("$PREFIX/playwright-cli/playwright-cli" --version 2>&1 | head -1 || true)"
     log "  node:           $node_v"
     log "  playwright-cli: ${cli_version:-(no output — check install)}"
-    log "  bundled chromium: $(ls -d "$PREFIX/playwright-cli/.browsers"/chromium* 2>/dev/null | head -1 || echo '?')"
+    log "  browsers:       $(installed_browsers)"
 
     cat <<NEXT
 
@@ -172,7 +169,7 @@ Done. Next, as in the README:
 
   WS=/root/.local/share/lanting/agents/<agent-id>/workspace
   mkdir -p "\$WS/skills/browser"
-  cp $PACK_DIR/SKILL.md "\$WS/skills/browser/SKILL.md"
+  cp "$PACK_DIR/SKILL.md" "\$WS/skills/browser/SKILL.md"
   chown -R --reference="\$WS" "\$WS/skills/browser"
   lanting agent stop <agent-id> && lanting agent start <agent-id>
 
