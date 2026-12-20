@@ -20,7 +20,7 @@ maintained by Microsoft and lives bundled with the binary — read it on
 demand:
 
 ```bash
-file_read /opt/lanting/playwright-cli/node_modules/playwright-core/lib/tools/cli-client/skill/SKILL.md
+file_read /opt/lanting/playwright-cli/node_modules/@playwright/cli/skills/playwright-cli/SKILL.md
 ```
 
 Reading it once at the start of a browser-heavy task is cheaper than guessing
@@ -54,7 +54,8 @@ You issue one shell command per action.
 The interaction loop is:
 
 1. `playwright-cli open <url>` (or `goto`)
-2. `playwright-cli snapshot` → CLI prints a YAML file path
+2. `playwright-cli snapshot` → CLI prints the path of a YAML file under
+   `.playwright-cli/` in the current directory
 3. `file_read` that path to see the accessibility tree
 4. Use the `e<n>` / `f0e<n>` element refs from the snapshot in subsequent
    commands (`click e15`, `fill e7 "..."`, etc.)
@@ -66,8 +67,8 @@ The interaction loop is:
 ```bash
 shell: playwright-cli open https://example.com
 shell: playwright-cli snapshot
-# → /tmp/playwright-cli-snap-2026-05-05T03-42-11.yaml
-file_read: /tmp/playwright-cli-snap-2026-05-05T03-42-11.yaml
+# → .playwright-cli/page-2026-05-05T03-42-11-123Z.yml
+file_read: .playwright-cli/page-2026-05-05T03-42-11-123Z.yml
 # pick the ref of what you want, e.g. e3 for "More information…" link
 shell: playwright-cli click e3
 shell: playwright-cli snapshot --filename=after-click.yaml
@@ -77,8 +78,17 @@ shell: playwright-cli close
 
 For anything beyond this — keyboard, drag, network mocking, multiple tabs,
 cookies, evaluating JS expressions, recording video, etc. — `file_read` the
-canonical SKILL.md (path above). It's ~400 lines of accurate, vendor-
+canonical SKILL.md (path above). It's ~500 lines of accurate, vendor-
 maintained command docs.
+
+## Which browser
+
+This pack installs Playwright's own Chromium build and nothing else.
+`playwright-cli open` gets the pack's config, which names it. Don't pass
+`--browser` (its values, chrome, msedge, firefox and webkit, are not
+installed). If you pass your own `--config`, or your current directory
+has a `.playwright/cli.config.json`, that config replaces the pack's: put
+`"browser": {"browserName": "chromium"}` in it.
 
 ## lanting-specific hygiene
 
@@ -109,8 +119,9 @@ maintained command docs.
 | Error                                              | Likely cause                                | Fix |
 |----------------------------------------------------|---------------------------------------------|-----|
 | `playwright-cli: command not found`                | Pack isn't installed on this host          | Tell the user to run lanting-pack-browser's `setup.sh` |
-| `Browser closed unexpectedly` immediately on open  | Chromium sandbox conflict with the agent's namespace seccomp profile | Operator may need to enable Chromium sandbox syscalls in policy — see lanting-pack-browser README "Future" section |
-| `executable doesn't exist at .../chromium`         | `setup.sh`'s `playwright install chromium` step didn't finish | Re-run setup.sh with PLAYWRIGHT_BROWSERS_PATH unset |
+| `Chromium distribution 'chrome' is not found at /opt/google/chrome/chrome` | `open` ran without the pack's config: your own `--config` or `.playwright/cli.config.json` lacks `browserName`, you passed `--browser chrome`, or the install predates the config | Fix or drop your config and `--browser`; otherwise tell the user to re-run lanting-pack-browser's `setup.sh` |
+| `Browser closed unexpectedly` immediately on open  | No `/dev/shm` in the agent namespace, the agent's memory limit, or `"chromiumSandbox": true` in a config (Chromium refuses its sandbox as root) | Tell the user: the pack's README step 2 covers `/dev/shm` and the memory limit |
+| `Executable doesn't exist at .../chromium...`      | `setup.sh`'s `install-browser chromium` step didn't finish, or `PLAYWRIGHT_BROWSERS_PATH` points elsewhere | Tell the user to re-run setup.sh with PLAYWRIGHT_BROWSERS_PATH unset |
 
 For everything else, the canonical SKILL.md's error table covers more.
 

@@ -16,9 +16,10 @@ commands; uninstall by deleting one directory.
 - ✅ A **bundled skill** (`SKILL.md`) that teaches an agent's LLM how to drive
   Microsoft's [`@playwright/cli`](https://github.com/microsoft/playwright-cli)
   via the `shell` tool the agent already has.
-- ✅ A **setup script** that installs Chromium + Node + `playwright-cli` into
-  `/opt/lanting/` once on the host. All agents on the host share that one
-  install — no per-agent download, no 150 MB-per-agent disk waste.
+- ✅ A **setup script** that installs Node, `playwright-cli` and
+  Playwright's own Chromium build into `/opt/lanting/` once on the host.
+  All agents on the host share that one install — no per-agent download,
+  no 150 MB-per-agent disk waste.
 - ❌ **Not** a lanting-core change. Nothing in `crates/` of the main repo is
   patched. Browser-aware policy flags / Landlock browser profile / cgroup
   bumps are deferred until a concrete user asks for the easy-button
@@ -52,9 +53,26 @@ cd /tmp/lanting-pack-browser
 sudo ./setup.sh                    # installs to /opt/lanting/, idempotent
 ```
 
+What it puts on the host:
+
+| Path | What |
+|------|------|
+| `/opt/lanting/node` | Node.js 22 or later: a tarball install, or links to the `node`, `npm` and `npx` already on the host's PATH |
+| `/opt/lanting/playwright-cli` | `@playwright/cli` 0.1.27, its launcher `playwright-cli`, the config `cli.config.json`, and Playwright's Chromium build under `.browsers` |
+| `/usr/local/bin/playwright-cli` | a link to the launcher |
+
+The version of `@playwright/cli` is pinned, and with it the Playwright
+and Chromium builds; `LANTING_PLAYWRIGHT_CLI_VERSION` installs another
+one, at your risk. Without a config, `@playwright/cli` looks for Google
+Chrome in `/opt/google/chrome`, which this pack does not install, so the
+launcher passes `cli.config.json` (`"browserName": "chromium"`) to
+`playwright-cli open`. It leaves it out when the caller names a config
+with `--config`, or when the current directory has its own
+`.playwright/cli.config.json`.
+
 ### 2. Wire the install into Lanting config
 
-`setup.sh` only places binaries on the host. To make Chromium actually
+`setup.sh` only places files on the host. To make Chromium actually
 work *inside* an agent's namespace you need to declare three things in
 your Lanting gateway config (`$LANTING_CONFIG`, else `~/.config/lanting/config.toml`
 of the user the gateway runs as: `/root/.config/lanting/config.toml` under
@@ -65,13 +83,9 @@ browser pack that needs them.
 Append this block to your config and restart the gateway:
 
 ```toml
-# Make the Chromium / Node / playwright-cli install visible to agents.
-# Mirror-bound at the same absolute path on the host and inside the
-# agent namespace.
-[[extra_mounts]]
-path = "/opt/lanting/chromium"
-mode = "ro"
-
+# Make the Node / playwright-cli install (Chromium included) visible to
+# agents. Mirror-bound at the same absolute path on the host and inside
+# the agent namespace.
 [[extra_mounts]]
 path = "/opt/lanting/node"
 mode = "ro"
@@ -88,12 +102,12 @@ mode = "ro"
 path = "/dev/shm"
 size_mb = 1024
 
-# Chromium's user-namespace sandbox needs `pivot_root` and
+# Chromium's own user-namespace sandbox needs `pivot_root` and
 # `userfaultfd`, both of which are in lanting's default seccomp blocklist,
 # and, from lanting 0.1.7, `user_namespaces`, which lets agents create user
-# namespaces at all. Without them Chromium cannot start its sandbox, and
-# running it with --no-sandbox would void lanting's per-agent isolation
-# guarantee. lanting refuses to relax other names from the blocklist
+# namespaces at all. The pack's default config runs Chromium without that
+# sandbox (see "Security notes"); the pack was tested with these names
+# relaxed. lanting refuses to relax other names from the blocklist
 # (mount, ptrace, bpf, etc.), so this list is bounded.
 [seccomp]
 allow_extra = ["pivot_root", "userfaultfd", "user_namespaces"]
@@ -179,25 +193,6 @@ The agent's LLM will now see the `browser` skill in its retrieval set
 and pull it into context whenever a user asks for something that needs
 a real browser.
 
-### 4. Verify the kernel actually allows nested user namespaces
-
-Chromium's sandbox does `unshare(CLONE_NEWUSER)` from inside the agent's
-own user namespace. Some hardened kernel configs reject nesting; if
-yours does, the seccomp / tmpfs config above won't help. Lanting includes
-a precheck that runs at the end of `lanting setup` and as part of `lanting
-doctor`:
-
-```bash
-lanting setup    # prints the kernel capability report at the end
-# or
-lanting doctor   # alongside the rest of the host checks
-```
-
-A green `nested user-namespace clone works` line means you're fine.
-A warn line means: either fix the kernel sysctl mentioned in the
-remediation, or skip this pack on this host. Lanting does NOT support
-running the browser pack with `--no-sandbox` as a fallback.
-
 ## Verify
 
 In a webchat session with the enabled agent:
@@ -211,12 +206,19 @@ If the agent says it can't use a browser, check:
 
 1. The skill file exists at the right path (`workspace/skills/browser/SKILL.md`).
 2. The agent's policy has `can_use_shell: true`.
-3. `which playwright-cli` returns `/opt/lanting/playwright-cli` from a host shell.
+3. `which playwright-cli` returns `/usr/local/bin/playwright-cli` from a
+   host shell, a link to `/opt/lanting/playwright-cli/playwright-cli`.
+
+If `playwright-cli open` fails with `Chromium distribution 'chrome' is
+not found at /opt/google/chrome/chrome`, the CLI did not get the pack's
+config: the install predates it (re-run `setup.sh`), the caller passed
+its own `--config`, or the agent's current directory has a
+`.playwright/cli.config.json` without `"browserName": "chromium"`.
 
 ## Uninstall
 
 ```bash
-sudo rm -rf /opt/lanting/chromium /opt/lanting/node /opt/lanting/playwright-cli
+sudo rm -rf /opt/lanting/node /opt/lanting/playwright-cli /usr/local/bin/playwright-cli
 # and remove the SKILL.md from any agent workspaces you copied it into
 ```
 
@@ -226,7 +228,7 @@ sudo rm -rf /opt/lanting/chromium /opt/lanting/node /opt/lanting/playwright-cli
 SKILL.md            content injected into the agent's system prompt — teaches
                     the LLM when to use browser vs web_fetch + the playwright-
                     cli command surface
-setup.sh            host-side installer for Chromium + Node + playwright-cli
+setup.sh            host-side installer for Node + playwright-cli + Chromium
 README.md           you're reading it
 LICENSE             Apache-2.0
 ```
@@ -239,7 +241,7 @@ runtime apply them mechanically without knowing they're for a browser.
 
 | Lanting primitive | What this pack uses it for |
 |----------------|----------------------------|
-| `[[extra_mounts]]` (Lanting spec §4.1) | Bind-mounts `/opt/lanting/{chromium,node,playwright-cli}` into the agent namespace so the LLM's `shell` calls find the binaries. |
+| `[[extra_mounts]]` (Lanting spec §4.1) | Bind-mounts `/opt/lanting/{node,playwright-cli}` into the agent namespace so the LLM's `shell` calls find the binaries. A path that does not exist on the host is skipped, not an error. |
 | `[[tmpfs_mounts]]` (Lanting spec §16.2) | Mounts a 1 GiB tmpfs at `/dev/shm` so Chromium's renderer-process IPC works on non-trivial pages. |
 | `[seccomp.allow_extra]` (Lanting spec §16.2) | Relaxes the runtime's syscall blocklist for `pivot_root` + `userfaultfd` — the two syscalls Chromium's user-namespace sandbox needs — and, from Lanting 0.1.7, `user_namespaces`, which lets the agent create the user namespace itself. Lanting restricts the operator's relaxation menu to a curated list (`OPERATOR_RELAXABLE_SYSCALLS` in `lanting-runtime/src/seccomp.rs`); even a hostile pack documentation cannot get an operator to relax `mount` / `ptrace` / `bpf`. |
 
@@ -248,12 +250,19 @@ lanting-core. Add a different pack later — same mechanism, no Lanting change.
 
 ## Security notes
 
-`playwright-cli` runs Chromium with its own internal sandbox enabled by
-default. The Lanting agent it's launched from is already inside a namespace +
-Landlock + seccomp + cgroup envelope (spec §4.1). The composition is fine for
-trusted-tenant workloads (the agent's own user driving their own browser);
-it is **not** sufficient for adversarial multi-tenant where you'd want the
-operator to additionally enforce per-domain allowlists.
+With `"browserName": "chromium"` and no `chromiumSandbox` setting,
+Playwright launches Chromium on Linux with `--no-sandbox`: Chromium's own
+renderer sandbox is off. (The agent is uid 0 inside its user namespace,
+and Chromium refuses to run as root without `--no-sandbox`, so
+`"chromiumSandbox": true` would stop it from starting.) What contains the
+browser is the Lanting agent it is launched from: a namespace +
+Landlock + seccomp + cgroup envelope (spec §4.1), the same as for any
+other tool the agent runs. A page that exploits the renderer gets the agent's
+access, its workspace and network included, not the host's. The
+composition is fine for trusted-tenant workloads (the agent's own user
+driving their own browser); it is **not** sufficient for adversarial
+multi-tenant where you'd want the operator to additionally enforce
+per-domain allowlists.
 
 If you're driving login-state pages, treat the cookie jar in the agent's
 workspace as sensitive — same hygiene as `~/.netrc`.
