@@ -2,18 +2,23 @@
 #
 # lanting-pack-browser — host installer
 #
-# Installs Chromium + Node.js + @playwright/cli into /opt/lanting/ once on the
-# host. All lanting agents on the host share the install — no per-agent
-# download. Idempotent: re-running upgrades in place.
+# Installs Node.js, @playwright/cli and Playwright's Chromium build into
+# /opt/lanting/ once on the host. All lanting agents on the host share the
+# install — no per-agent download. Idempotent: re-running installs the
+# pinned version in place.
 #
 # Tested on Debian 12 / Ubuntu 24.04. Other distros: read the comments in
-# install_chromium / install_node and adapt the package commands.
+# install_node.
 
 set -euo pipefail
 
 PREFIX="${LANTING_PACK_PREFIX:-/opt/lanting}"
 NODE_VERSION="${LANTING_NODE_VERSION:-22}"   # LTS-current
-PLAYWRIGHT_CLI_VERSION="${LANTING_PLAYWRIGHT_CLI_VERSION:-latest}"
+# An exact version: @playwright/cli pins its playwright-core, and that pins
+# the Chromium build. Raise it only after `playwright-cli open` works with
+# the new version inside an agent.
+PLAYWRIGHT_CLI_VERSION="${LANTING_PLAYWRIGHT_CLI_VERSION:-0.1.27}"
+PACK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 log() { printf '\033[1;36m[pack]\033[0m %s\n' "$*"; }
 err() { printf '\033[1;31m[pack]\033[0m %s\n' "$*" >&2; }
@@ -23,67 +28,6 @@ require_root() {
         err "this script writes under $PREFIX — re-run with sudo, or set LANTING_PACK_PREFIX to a writable path"
         exit 1
     fi
-}
-
-detect_pkg_manager() {
-    if command -v apt-get >/dev/null 2>&1; then
-        echo apt
-    elif command -v dnf >/dev/null 2>&1; then
-        echo dnf
-    elif command -v pacman >/dev/null 2>&1; then
-        echo pacman
-    elif command -v brew >/dev/null 2>&1; then
-        echo brew
-    else
-        echo unknown
-    fi
-}
-
-install_chromium() {
-    local pm
-    pm="$(detect_pkg_manager)"
-    case "$pm" in
-        apt)
-            log "installing Chromium via apt"
-            apt-get update -qq
-            # chromium on Debian; chromium-browser on Ubuntu pre-22; ubuntu 24+ uses snap-shim
-            # (we want the real .deb; on snap-default ubuntu, install chromium from t64 if needed).
-            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-                chromium chromium-driver \
-                libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libxkbcommon0 \
-                libxcomposite1 libxdamage1 libxrandr2 libgbm1 libpango-1.0-0 \
-                libcairo2 libasound2t64 fonts-liberation \
-                || DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends chromium-browser
-            ;;
-        dnf)
-            log "installing Chromium via dnf"
-            dnf install -y chromium chromium-headless
-            ;;
-        pacman)
-            log "installing Chromium via pacman"
-            pacman -S --noconfirm --needed chromium
-            ;;
-        brew)
-            err "brew detected — macOS isn't a tested target. Install Chromium yourself, then re-run with LANTING_PACK_SKIP_CHROMIUM=1"
-            exit 2
-            ;;
-        *)
-            err "unknown package manager. Install Chromium manually, then re-run with LANTING_PACK_SKIP_CHROMIUM=1"
-            exit 2
-            ;;
-    esac
-
-    # Symlink whichever name we got into a stable path.
-    mkdir -p "$PREFIX/chromium"
-    for cand in /usr/bin/chromium /usr/bin/chromium-browser /usr/bin/google-chrome; do
-        if [ -x "$cand" ]; then
-            ln -sf "$cand" "$PREFIX/chromium/chromium"
-            log "linked $cand → $PREFIX/chromium/chromium"
-            return
-        fi
-    done
-    err "Chromium binary not found after install"
-    exit 3
 }
 
 install_node() {
@@ -104,7 +48,7 @@ install_node() {
     fi
 
     # Tarball install — keeps lanting-pack-browser self-contained, no nodesource repo gunk.
-    local arch tarball url tmp
+    local arch url tmp
     arch="$(uname -m)"
     case "$arch" in
         x86_64) arch=x64 ;;
@@ -112,7 +56,6 @@ install_node() {
         *) err "unsupported arch: $arch"; exit 4 ;;
     esac
     # Resolve "current LTS in series N" — request the well-known latest-vN url
-    tarball="node-latest-linux-$arch.tar.xz"
     url="https://nodejs.org/dist/latest-v${NODE_VERSION}.x/$(curl -fsSL "https://nodejs.org/dist/latest-v${NODE_VERSION}.x/" \
         | grep -oE "node-v[0-9.]+-linux-${arch}.tar.xz" | head -1)"
     if [ -z "${url%*/}" ]; then
@@ -144,50 +87,94 @@ install_playwright_cli() {
 JSON
     "$PREFIX/node/bin/npm" install --omit=dev --no-fund --no-audit --silent
 
+    # Without a config, @playwright/cli opens the "chrome" channel
+    # (/opt/google/chrome), which this pack does not install. This config
+    # names Playwright's own Chromium build instead.
+    cat > "$PREFIX/playwright-cli/cli.config.json" <<'JSON'
+{
+  "browser": {
+    "browserName": "chromium"
+  }
+}
+JSON
+
     # Stable launcher. Resolves to @playwright/cli's actual entry
     # (playwright-cli.js at the package root, NOT dist/cli.js — the package
     # ships the script directly). Pins PLAYWRIGHT_BROWSERS_PATH next to the
-    # install so an updated chromium download lands beside the cli, not in
-    # the calling user's $HOME cache.
-    cat > "$PREFIX/playwright-cli/playwright-cli" <<SH
-#!/usr/bin/env bash
-HERE="\$(cd "\$(dirname "\$(readlink -f "\$0")")" && pwd)"
-export PLAYWRIGHT_BROWSERS_PATH="\${PLAYWRIGHT_BROWSERS_PATH:-\$HERE/.browsers}"
-exec "$PREFIX/node/bin/node" "\$HERE/node_modules/@playwright/cli/playwright-cli.js" "\$@"
+    # install so the chromium download lands beside the cli, not in the
+    # calling user's $HOME cache. Turns off the CLI's update notice: the
+    # version is pinned here, and agents cannot `npm install -g` over it.
+    # Passes cli.config.json to `open` (the only command that accepts
+    # --config), unless the caller names a config or the current directory
+    # has its own .playwright/cli.config.json.
+    {
+        printf '#!/usr/bin/env bash\n'
+        printf 'node=%q\n' "$PREFIX/node/bin/node"
+        cat <<'SH'
+here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-$here/.browsers}"
+export NO_UPDATE_NOTIFIER="${NO_UPDATE_NOTIFIER:-1}"
+
+command=""
+config_named=0
+skip=0
+for arg in "$@"; do
+    if [ "$skip" -eq 1 ]; then
+        skip=0
+        continue
+    fi
+    case "$arg" in
+        --config) config_named=1; skip=1 ;;
+        --config=*) config_named=1 ;;
+        -s|--session) skip=1 ;;
+        -*) ;;
+        *) if [ -z "$command" ]; then command="$arg"; fi ;;
+    esac
+done
+if [ "$command" = open ] && [ "$config_named" -eq 0 ] && [ ! -f .playwright/cli.config.json ]; then
+    set -- --config "$here/cli.config.json" "$@"
+fi
+exec "$node" "$here/node_modules/@playwright/cli/playwright-cli.js" "$@"
 SH
+    } > "$PREFIX/playwright-cli/playwright-cli"
     chmod +x "$PREFIX/playwright-cli/playwright-cli"
 
     log "downloading Playwright's bundled chromium (~115 MB)"
     "$PREFIX/playwright-cli/playwright-cli" install-browser chromium >/dev/null
     log "chromium-headless-shell installed under $PREFIX/playwright-cli/.browsers"
 
-    # Expose on system PATH so agents inside namespaces see it without
-    # extra bind-mount fuss (the namespace inherits the host's PATH-bound
-    # files via the standard /usr bind-mount).
+    # Put the launcher on PATH. Agents see /usr/local/bin, but the link
+    # points into $PREFIX/playwright-cli, so the gateway config still has
+    # to mount $PREFIX/playwright-cli and $PREFIX/node (README step 2).
     ln -sf "$PREFIX/playwright-cli/playwright-cli" /usr/local/bin/playwright-cli
     log "symlinked $PREFIX/playwright-cli/playwright-cli → /usr/local/bin/playwright-cli"
 }
 
 verify() {
     log "verifying"
-    local node_v cli_help
+    local node_v cli_version
     node_v="$("$PREFIX/node/bin/node" -v)"
-    cli_help="$("$PREFIX/playwright-cli/playwright-cli" --help 2>&1 | head -1 || true)"
+    cli_version="$("$PREFIX/playwright-cli/playwright-cli" --version 2>&1 | head -1 || true)"
     log "  node:           $node_v"
-    log "  playwright-cli: ${cli_help:-(no output — check install)}"
+    log "  playwright-cli: ${cli_version:-(no output — check install)}"
     log "  bundled chromium: $(ls -d "$PREFIX/playwright-cli/.browsers"/chromium* 2>/dev/null | head -1 || echo '?')"
 
     cat <<NEXT
 
-Done. To enable browser for an agent:
+Done. Next, as in the README:
 
-  mkdir -p ~/.local/share/lanting/agents/<agent-id>/workspace/skills/browser
-  cp $(pwd)/SKILL.md ~/.local/share/lanting/agents/<agent-id>/workspace/skills/browser/SKILL.md
+1. Add the [[extra_mounts]] for $PREFIX/node and $PREFIX/playwright-cli,
+   the /dev/shm tmpfs and the seccomp names to the gateway config, then
+   restart the gateway.
+
+2. For each agent that should use the browser, as root (this path is the
+   default workspace_root under Lanting's systemd unit):
+
+  WS=/root/.local/share/lanting/agents/<agent-id>/workspace
+  mkdir -p "\$WS/skills/browser"
+  cp $PACK_DIR/SKILL.md "\$WS/skills/browser/SKILL.md"
+  chown -R --reference="\$WS" "\$WS/skills/browser"
   lanting agent stop <agent-id> && lanting agent start <agent-id>
-
-Add $PREFIX/playwright-cli to PATH (or symlink the launcher into /usr/local/bin):
-
-  ln -sf $PREFIX/playwright-cli/playwright-cli /usr/local/bin/playwright-cli
 
 Then in a webchat, ask the agent to use a browser for a page web_fetch can't
 read. The agent's LLM picks up the SKILL.md from its workspace at session
