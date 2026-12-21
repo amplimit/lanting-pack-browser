@@ -104,28 +104,30 @@ JSON
 }
 JSON
 
-    # Stable launcher. Resolves to @playwright/cli's actual entry
-    # (playwright-cli.js at the package root, NOT dist/cli.js — the package
-    # ships the script directly). Pins PLAYWRIGHT_BROWSERS_PATH next to the
-    # install so the browser download lands beside the cli, not in the
-    # calling user's $HOME cache. Turns off the CLI's update notice: the
-    # version is pinned here, and agents cannot `npm install -g` over it.
-    # Names cli.config.json in PLAYWRIGHT_MCP_CONFIG, which `open` and
-    # `attach` read (the browser daemon they start inherits it). A config
-    # given with --config, or a .playwright/cli.config.json in the current
-    # directory, takes precedence over it.
-    {
-        printf '#!/usr/bin/env bash\n'
-        printf 'node=%q\n' "$PREFIX/node/bin/node"
-        cat <<'SH'
-here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
-export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-$here/.browsers}"
-export PLAYWRIGHT_MCP_CONFIG="${PLAYWRIGHT_MCP_CONFIG:-$here/cli.config.json}"
-export NO_UPDATE_NOTIFIER="${NO_UPDATE_NOTIFIER:-1}"
-exec "$node" "$here/node_modules/@playwright/cli/playwright-cli.js" "$@"
-SH
-    } > "$PREFIX/playwright-cli/playwright-cli"
-    chmod +x "$PREFIX/playwright-cli/playwright-cli"
+    # The operator's settings, read by the launcher on every command.
+    # Written only when absent: re-running setup.sh keeps the operator's
+    # edits.
+    if [ ! -e "$PREFIX/playwright-cli/settings.conf" ]; then
+        cat > "$PREFIX/playwright-cli/settings.conf" <<'CONF'
+# lanting-pack-browser settings. The playwright-cli launcher reads this
+# file on every command, so an edit applies to the next command, with no
+# restart. Only these keys with a whole number count; other lines are
+# ignored, and a key that is missing takes its default.
+
+# Browsers one agent may run at once; 0: no limit.
+max_browsers=2
+# Close a browser left idle this long (minutes); 0: never.
+idle_minutes=10
+CONF
+        log "wrote $PREFIX/playwright-cli/settings.conf"
+    else
+        log "kept $PREFIX/playwright-cli/settings.conf"
+    fi
+
+    # The launcher (launcher.sh in this repo, which says what it sets up):
+    # runs @playwright/cli with the node in $PREFIX/node, a session per
+    # chat, the idle timeout and the cap on browsers from settings.conf.
+    install -m 0755 "$PACK_DIR/launcher.sh" "$PREFIX/playwright-cli/playwright-cli"
 
     # playwright-cli runs the browser headless, and Playwright drives
     # chromium-headless-shell for headless Chromium, so the full Chromium
@@ -157,6 +159,7 @@ verify() {
     log "  node:           $node_v"
     log "  playwright-cli: ${cli_version:-(no output — check install)}"
     log "  browsers:       $(installed_browsers)"
+    log "  settings:       $PREFIX/playwright-cli/settings.conf"
 
     cat <<NEXT
 

@@ -64,7 +64,7 @@ What it puts on the host:
 | Path | What |
 |------|------|
 | `/opt/lanting/node` | Node.js 22 or later: a tarball install, or links to the `node`, `npm` and `npx` already on the host's PATH |
-| `/opt/lanting/playwright-cli` | `@playwright/cli` 0.1.27, its launcher `playwright-cli`, the config `cli.config.json`, and under `.browsers` Playwright's `chromium-headless-shell` (what Playwright runs for headless Chromium, and playwright-cli runs headless) and `ffmpeg` (for video recording) |
+| `/opt/lanting/playwright-cli` | `@playwright/cli` 0.1.27, its launcher `playwright-cli`, the config `cli.config.json`, the settings `settings.conf` (see "Settings"), and under `.browsers` Playwright's `chromium-headless-shell` (what Playwright runs for headless Chromium, and playwright-cli runs headless) and `ffmpeg` (for video recording) |
 | `/usr/local/bin/playwright-cli` | a link to the launcher |
 
 The version of `@playwright/cli` is pinned, and with it the Playwright
@@ -75,6 +75,51 @@ launcher sets `PLAYWRIGHT_MCP_CONFIG` to `cli.config.json`
 (`"browserName": "chromium"`), which `open` and `attach` read. A config
 named with `--config`, or a `.playwright/cli.config.json` in the current
 directory, takes precedence over it.
+
+### Settings
+
+`/opt/lanting/playwright-cli/settings.conf` holds the operator's
+settings for all agents on the host. `setup.sh` writes it only when it
+is absent, so a re-run keeps your edits:
+
+```sh
+# Browsers one agent may run at once; 0: no limit.
+max_browsers=2
+# Close a browser left idle this long (minutes); 0: never.
+idle_minutes=10
+```
+
+The launcher reads it on every command, so an edit applies to the next
+command an agent runs, with no restart of the gateway or the agents
+(agents see the directory through their read-only mount). Only these two
+keys with a whole number count; other lines are ignored, the file is
+never run as a script, and a missing file or key takes the default
+above.
+
+- **A session per chat.** An agent runs its chats concurrently. When a
+  command gives no `-s`/`--session`, the launcher names its session after
+  the chat it runs for (`$LANTING_CHAT`, which the Lanting gateway sets
+  for shell commands, amplimit/lanting#514), so two chats do not drive
+  the same page. Without `$LANTING_CHAT` every chat shares the CLI's
+  `default` session, as before.
+- **`idle_minutes`.** A browser left without a command this long closes
+  (the CLI's own default is one hour). `open --idle-timeout=<ms>`
+  overrides it for one session.
+- **`max_browsers`.** Before an `open` that would start a browser, the
+  launcher counts the agent's live sessions (those `playwright-cli list
+  --all` shows, plus `open`s still starting). At `max_browsers` it starts
+  nothing and fails with a message that names the open sessions and tells
+  the agent to close one or wait. Reopening a session that is already
+  open is not refused. The count and the `open`s starting are kept under
+  a lock in the agent's `~/.cache/lanting-playwright-cli`, so chats
+  opening together cannot pass the cap.
+
+Sizing: Chromium with one tab takes about 250-300 MB, more on a heavy
+page, and all of an agent's browsers count against its `memory_mb` with
+the agent's own runtime. Set `memory_mb` to about 300 MB times the
+browsers you expect the agent to run at once (at most `max_browsers`),
+plus what the agent needs without a browser; see step 2 for the
+minimum.
 
 ### 2. Wire the install into Lanting config
 
@@ -147,8 +192,9 @@ allow egress (`permissions.can_access_network` and
 start.
 
 The memory limit is `resource_limits.memory_mb` in the agent's policy
-(512 by default). 1024 is the minimum; 1536–2048 is comfortable. Below
-~1024 the agent is OOM-killed on the first big page load.
+(512 by default). 1024 is the minimum; 1536–2048 is comfortable for the
+default `max_browsers=2`. Below ~1024 the agent is OOM-killed on the
+first big page load.
 
 - **Team roles** (multi-user): `lanting role set-policy <role-id>
   <policy-file>` replaces a team role's whole policy with a JSON file,
@@ -234,6 +280,8 @@ SKILL.md            content injected into the agent's system prompt — teaches
                     the LLM when to use browser vs web_fetch + the playwright-
                     cli command surface
 setup.sh            host-side installer for Node + playwright-cli + Chromium
+launcher.sh         the playwright-cli launcher setup.sh installs: session per
+                    chat, idle timeout, cap on browsers, from settings.conf
 README.md           you're reading it
 LICENSE             Apache-2.0
 ```
