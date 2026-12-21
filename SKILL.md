@@ -62,6 +62,31 @@ The interaction loop is:
 5. **Re-snapshot after any state change** (navigation, click that re-renders,
    modal). Refs are valid only against the most recent snapshot.
 
+## One browser per chat
+
+Each chat gets its own browser session without you doing anything: the
+pack's `playwright-cli` names the session after the chat the command runs
+for, so another chat of yours that uses the browser at the same time does
+not navigate your page away. Don't pass `-s`/`--session` unless you want a
+second browser in the same chat. Don't run `close-all` or `kill-all`: they
+close the other chats' browsers too. A login in one chat's browser is not
+in another's: `state-save` it in one and `state-load` it in the other.
+
+A browser closes by itself after some minutes without a command (the
+operator sets how many; `open --idle-timeout=<ms>` overrides it for one
+session), and the page and its state go with it: `open` again if a later
+command says the browser is not open.
+
+The operator caps how many browsers you may run at once, across all your
+chats, since each holds about 300 MB of your memory. At the cap, `open`
+fails with a message that starts `playwright-cli: did not open browser
+session` and names the sessions that are open. Nothing was started. Then
+close a session of yours you no longer need (`playwright-cli -s=<name>
+close`), or wait until one closes (a session closes by itself after the
+idle minutes the message gives, without a command) and try again; leave a
+session another chat is still using. If it keeps failing, tell the user the browser is busy and
+continue with `web_fetch`, or later.
+
 ## Minimal example
 
 ```bash
@@ -102,10 +127,10 @@ has a `.playwright/cli.config.json`, that config replaces the pack's: put
   unless asked. Don't copy the contents into typed memory via
   `memory_remember`. The path can go in memory ("login state for site X
   saved at workspace/.playwright-cli/auth.json"), the value can't.
-- **Close when done.** `playwright-cli close` ends the browser session.
-  Leaving sessions open doesn't break anything — they share the agent's
-  cgroup memory cap — but a hung browser eating ~300 MB is noisy and
-  visible in `lanting status`.
+- **Close when done.** `playwright-cli close` ends this chat's browser
+  as soon as you have what you need. A browser left open holds ~300 MB
+  of your memory and one of the few browsers you may run at once, until
+  it times out, so another chat may be refused one meanwhile.
 - **Don't loop forever.** If a page is hostile / flaky after 2-3
   attempts, stop. Take a `screenshot --full-page`, share it with the
   user, and decide together. Your iteration cap will end the loop with
@@ -123,6 +148,8 @@ has a `.playwright/cli.config.json`, that config replaces the pack's: put
 | `Chromium distribution 'chrome' is not found at /opt/google/chrome/chrome` | `open` ran without the pack's config: your own `--config` or `.playwright/cli.config.json` lacks `browserName`, you passed `--browser chrome`, or the install predates the config | Fix or drop your config and `--browser`; otherwise tell the user to re-run lanting-pack-browser's `setup.sh` |
 | `Host system is missing dependencies to run browsers` | Chromium's system libraries are not installed on the host | Tell the user to re-run lanting-pack-browser's `setup.sh` without `LANTING_PACK_SKIP_DEPS` |
 | `Browser closed unexpectedly` immediately on open  | No `/dev/shm` in the agent namespace, the agent's memory limit, or `"chromiumSandbox": true` in a config (Chromium refuses its sandbox as root) | Tell the user: the pack's README step 2 covers `/dev/shm` and the memory limit |
+| `playwright-cli: did not open browser session '...': this agent already runs N browsers at once` | Your chats have as many browsers open as the operator allows | Close one of yours you no longer need, or wait and retry (see "One browser per chat") |
+| `Browser '...' is not open` after it worked earlier | It closed itself after the idle timeout, or you closed it | `open` again (log in again, or `state-load` a saved state) |
 | `Executable doesn't exist at .../chromium...`      | You passed `--headed` (only the headless build is installed), `setup.sh`'s `install-browser` step didn't finish, or `PLAYWRIGHT_BROWSERS_PATH` points elsewhere | Drop `--headed`; otherwise tell the user to re-run setup.sh with PLAYWRIGHT_BROWSERS_PATH unset |
 
 For everything else, the canonical SKILL.md's error table covers more.
