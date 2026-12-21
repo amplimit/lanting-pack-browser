@@ -82,8 +82,9 @@ chats, since each holds about 300 MB of your memory. At the cap, `open`
 fails with a message that starts `playwright-cli: did not open browser
 session` and names the sessions that are open. Nothing was started. Then
 close a session of yours you no longer need (`playwright-cli -s=<name>
-close`), or wait a minute and try again; leave a session another chat is
-still using. If it keeps failing, tell the user the browser is busy and
+close`), or wait until one closes (a session closes by itself after the
+idle minutes the message gives, without a command) and try again; leave a
+session another chat is still using. If it keeps failing, tell the user the browser is busy and
 continue with `web_fetch`, or later.
 
 ## Minimal example

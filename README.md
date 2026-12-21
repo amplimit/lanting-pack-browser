@@ -85,7 +85,8 @@ is absent, so a re-run keeps your edits:
 ```sh
 # Browsers one agent may run at once; 0: no limit.
 max_browsers=2
-# Close a browser left idle this long (minutes); 0: never.
+# Close a browser left idle this long (minutes); 0: never; at most 35791
+# (about 24.8 days), a larger value reads as 35791.
 idle_minutes=10
 ```
 
@@ -94,7 +95,9 @@ command an agent runs, with no restart of the gateway or the agents
 (agents see the directory through their read-only mount). Only these two
 keys with a whole number count; other lines are ignored, the file is
 never run as a script, and a missing file or key takes the default
-above.
+above. `setup.sh` creates the file with mode 0644, since agents read it
+under their own uid; if an agent cannot read it, the launcher says so on
+stderr at every command and uses the defaults.
 
 - **A session per chat.** An agent runs its chats concurrently. When a
   command gives no `-s`/`--session`, the launcher names its session after
@@ -104,7 +107,9 @@ above.
   `default` session, as before.
 - **`idle_minutes`.** A browser left without a command this long closes
   (the CLI's own default is one hour). `open --idle-timeout=<ms>`
-  overrides it for one session.
+  overrides it for one session. At most 35791 (about 24.8 days): the
+  browser's idle timer is a Node `setTimeout`, which fires at once for a
+  delay above 2^31-1 ms, so a larger value reads as 35791.
 - **`max_browsers`.** Before an `open` that would start a browser, the
   launcher counts the agent's live sessions (those `playwright-cli list
   --all` shows, plus `open`s still starting). At `max_browsers` it starts
@@ -282,6 +287,8 @@ SKILL.md            content injected into the agent's system prompt — teaches
 setup.sh            host-side installer for Node + playwright-cli + Chromium
 launcher.sh         the playwright-cli launcher setup.sh installs: session per
                     chat, idle timeout, cap on browsers, from settings.conf
+test/launcher.sh    tests of the launcher with a stand-in for the CLI
+                    (bash test/launcher.sh; see the file for what it needs)
 README.md           you're reading it
 LICENSE             Apache-2.0
 ```

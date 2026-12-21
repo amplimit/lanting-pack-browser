@@ -29,7 +29,10 @@
 #
 # settings.conf, beside this file, is read on every call, as key=value
 # lines; only the two keys below with a whole number count, anything else
-# is ignored. It is never sourced.
+# is ignored. It is never sourced. idle_minutes above 35791 reads as
+# 35791 (about 24.8 days): the browser daemon's idle timer is a Node
+# setTimeout, which fires at once for a delay above 2^31-1 ms, and would
+# close the browser after every command.
 
 set -u
 
@@ -38,13 +41,20 @@ node="$(dirname "$here")/node/bin/node"
 cli="$here/node_modules/@playwright/cli/playwright-cli.js"
 settings="$here/settings.conf"
 place=""
+lock_fd=""
 
 max_browsers=2
 idle_minutes=10
+idle_minutes_max=35791
 
 read_settings() {
     local line key value
-    [ -r "$settings" ] || return 0
+    [ -e "$settings" ] || return 0
+    if [ ! -r "$settings" ]; then
+        printf 'playwright-cli: cannot read %s, so the defaults apply (max_browsers=%s, idle_minutes=%s); the operator should make it readable (chmod 0644).\n' \
+            "$settings" "$max_browsers" "$idle_minutes" >&2
+        return 0
+    fi
     while IFS= read -r line || [ -n "$line" ]; do
         line="${line%$'\r'}"
         [[ $line =~ ^[[:space:]]*([a-z_]+)[[:space:]]*=[[:space:]]*([0-9]{1,6})[[:space:]]*$ ]] || continue
@@ -55,6 +65,16 @@ read_settings() {
             idle_minutes) idle_minutes="$value" ;;
         esac
     done < "$settings"
+    if [ "$idle_minutes" -gt "$idle_minutes_max" ]; then
+        idle_minutes="$idle_minutes_max"
+    fi
+}
+
+close_lock() {
+    if [ -n "$lock_fd" ]; then
+        exec {lock_fd}>&-
+        lock_fd=""
+    fi
 }
 
 chat_session() {
@@ -132,7 +152,11 @@ JS
 # file in opening/ named by this process's pid and holding its start time
 # and the session name; an `open` running counts as a browser until it
 # returns, by which time its session is live. A place whose process is
-# gone (killed before it could remove the file) is dropped. The lock is
+# gone (killed before it could remove the file) is dropped. The places are
+# read before the live sessions: an `open` removes its place when it
+# returns, without the lock, so read the other way round a session that
+# went live meanwhile would be in neither list; read this way it is in
+# one or both, and is counted once. The lock is
 # held only for the count, not for the `open`, so opens do not queue
 # behind a slow page; and its descriptor is closed before node starts the
 # CLI, as the browser daemon the CLI leaves running would inherit it and
@@ -149,30 +173,13 @@ open_within_limit() {
 
     state="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/lanting-playwright-cli"
     if mkdir -p "$state/opening" 2>/dev/null && : 2>/dev/null >> "$state/lock"; then
-        exec 9>> "$state/lock"
+        exec {lock_fd}>> "$state/lock"
         if command -v flock > /dev/null 2>&1; then
-            flock -w 30 9 || true
+            flock -w 30 "$lock_fd" || true
         fi
     else
         state=""
     fi
-
-    report="$("$node" -e "$sessions_js" -- "$cli" "$@" 9>&-)"
-    status=$?
-    if [ "$status" -ne 0 ]; then
-        exec 9>&-
-        printf 'playwright-cli: could not count the open browser sessions, so max_browsers is not enforced for this command.\n' >&2
-        exec "$node" "$cli" "$@"
-    fi
-    if [ -z "$report" ]; then
-        exec 9>&-
-        exec "$node" "$cli" "$@"
-    fi
-
-    mapfile -t lines <<< "$report"
-    name="${lines[0]}"
-    state_of_name="${lines[1]:-new}"
-    others=("${lines[@]:2}")
 
     if [ -n "$state" ]; then
         for file in "$state"/opening/*; do
@@ -180,7 +187,7 @@ open_within_limit() {
             pid="${file##*/}"
             pending_name=""
             start=""
-            IFS=' ' read -r start pending_name < "$file" 2>/dev/null || true
+            { IFS=' ' read -r start pending_name < "$file"; } 2>/dev/null || true
             if [[ $pid =~ ^[0-9]+$ ]] && [ "$pid" != "$$" ] && [ -n "$start" ] \
                 && [ "$(start_time "$pid")" = "$start" ]; then
                 pending+=("$pending_name")
@@ -189,6 +196,23 @@ open_within_limit() {
             fi
         done
     fi
+
+    report="$(close_lock; "$node" -e "$sessions_js" -- "$cli" "$@")"
+    status=$?
+    if [ "$status" -ne 0 ]; then
+        close_lock
+        printf 'playwright-cli: could not count the open browser sessions, so max_browsers is not enforced for this command.\n' >&2
+        exec "$node" "$cli" "$@"
+    fi
+    if [ -z "$report" ]; then
+        close_lock
+        exec "$node" "$cli" "$@"
+    fi
+
+    mapfile -t lines <<< "$report"
+    name="${lines[0]}"
+    state_of_name="${lines[1]:-new}"
+    others=("${lines[@]:2}")
 
     if [ "$state_of_name" != live ]; then
         for item in "${pending[@]}"; do
@@ -214,7 +238,7 @@ open_within_limit() {
             list="${list:+$list, }'$item' (opening)"
         done
         if [ "$count" -ge "$max_browsers" ]; then
-            exec 9>&-
+            close_lock
             refuse "$name" "$count" "$list"
             exit 1
         fi
@@ -227,7 +251,7 @@ open_within_limit() {
         trap 'exit 130' INT
         trap 'exit 143' TERM
     fi
-    exec 9>&-
+    close_lock
 
     "$node" "$cli" "$@"
     exit $?

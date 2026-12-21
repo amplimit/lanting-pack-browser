@@ -106,7 +106,8 @@ JSON
 
     # The operator's settings, read by the launcher on every command.
     # Written only when absent: re-running setup.sh keeps the operator's
-    # edits.
+    # edits. Mode 0644 whatever root's umask, as the agents read it under
+    # their own uid; the launcher warns when it cannot.
     if [ ! -e "$PREFIX/playwright-cli/settings.conf" ]; then
         cat > "$PREFIX/playwright-cli/settings.conf" <<'CONF'
 # lanting-pack-browser settings. The playwright-cli launcher reads this
@@ -116,9 +117,11 @@ JSON
 
 # Browsers one agent may run at once; 0: no limit.
 max_browsers=2
-# Close a browser left idle this long (minutes); 0: never.
+# Close a browser left idle this long (minutes); 0: never; at most 35791
+# (about 24.8 days), a larger value reads as 35791.
 idle_minutes=10
 CONF
+        chmod 0644 "$PREFIX/playwright-cli/settings.conf"
         log "wrote $PREFIX/playwright-cli/settings.conf"
     else
         log "kept $PREFIX/playwright-cli/settings.conf"
