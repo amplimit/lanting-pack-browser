@@ -17,7 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: shellcheck
-        run: shellcheck setup.sh uninstall.sh launcher.sh test/launcher.sh
+        run: shellcheck setup.sh uninstall.sh launcher.sh test/*.sh
       - name: SKILL.md has the version of pack.toml
         run: |
           version="$(sed -n 's/^version = "\(.*\)"$/\1/p' pack.toml)"

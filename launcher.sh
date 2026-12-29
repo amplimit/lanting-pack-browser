@@ -233,7 +233,8 @@ open_within_limit() {
             list="${list:+$list, }'$item'"
         done
         for item in "${pending[@]}"; do
-            [ -n "$item" ] && [ "$item" != "$name" ] || continue
+            [ -n "$item" ] || continue
+            [ "$item" != "$name" ] || continue
             [ -z "${seen[$item]:-}" ] || continue
             seen[$item]=1
             count=$((count + 1))
