@@ -17,7 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: shellcheck
-        run: shellcheck setup.sh uninstall.sh launcher.sh test/*.sh
+        run: shellcheck -x *.sh test/*.sh
       - name: SKILL.md has the version of pack.toml
         run: |
           version="$(sed -n 's/^version = "\(.*\)"$/\1/p' pack.toml)"
@@ -49,12 +49,17 @@ jobs:
 
   install:
     # With the Lanting that pack.toml asks for, which also validates the
-    # manifest: install, open a page, update, remove.
+    # manifest: install, open a page, update, remove, and take over an
+    # install of the setup.sh before `lanting pack`.
     name: lanting pack install
     needs: archive
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: 4c4ed1aac297e0a520dd7872542cb0fb2039a93a
+          path: earlier
       - uses: actions/download-artifact@v4
         with:
           name: archive
@@ -71,5 +76,5 @@ jobs:
           sha256sum -c "$asset.sha256"
           tar -xzf "$asset"
           sudo install -m 0755 "$(find . -type f -name lanting | head -n 1)" /usr/local/bin/lanting
-      - name: install, use, update and remove the pack
-        run: bash test/install.sh dist/lanting-pack-browser-*.tar.gz
+      - name: install, use, update, remove and take over
+        run: bash test/install.sh dist/lanting-pack-browser-*.tar.gz earlier

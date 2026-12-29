@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 #
 # Installs the pack's archive with `lanting pack`, opens a page, updates it
-# with changed settings, has an update fail, and removes it. Run on a machine
-# to throw away, as a user with sudo:
+# with changed settings, has an update fail, and removes it; then takes over
+# an install made by the setup.sh of 0.1.0, in the directory given second.
+# Run on a machine to throw away, as a user with sudo:
 #
-#   CI=true bash test/install.sh lanting-pack-browser-0.2.0.tar.gz
+#   CI=true bash test/install.sh lanting-pack-browser-0.2.0.tar.gz setup-0.1.0
 
 set -euo pipefail
 
 [ "${CI:-}" = true ] || { echo "only on a machine to throw away, with CI=true" >&2; exit 2; }
 archive="$(readlink -f "$1")"
+earlier="$(readlink -f "$2")"
 target=/opt/lanting/playwright-cli
 record=/etc/lanting/packs/browser.toml
 work="$(mktemp -d)"
@@ -42,6 +44,18 @@ browse() {
     ok "$1"
 }
 
+# Removes the pack, with a browser open.
+remove() {
+    local path
+    (cd "$work" && playwright-cli open https://example.com > /dev/null)
+    sudo lanting pack remove browser --yes
+    for path in "$target" /usr/local/bin/playwright-cli /var/lib/lanting/packs/browser "$record"; do
+        if [ -e "$path" ] || [ -L "$path" ]; then die "$path was left"; fi
+    done
+    ! pgrep -f "$target/" || die "a browser was left open"
+    ok "$1"
+}
+
 sudo lanting pack install "$archive" --unsigned-ok --yes
 grep -q '^installed_by' "$record" || die "no record"
 browse "installed: opens a page"
@@ -65,8 +79,17 @@ fi
 [ -z "$(sudo find "$target" -maxdepth 1 -name '.work.*')" ] || die "a failed update left files"
 browse "an update that fails leaves the version before working"
 
-sudo lanting pack remove browser --yes
-for path in "$target" /usr/local/bin/playwright-cli /var/lib/lanting/packs/browser "$record"; do
-    if [ -e "$path" ] || [ -L "$path" ]; then die "$path was left"; fi
-done
-ok "removed"
+remove "removed, the browser that was open closed"
+
+sudo "$earlier/setup.sh"
+sudo sed -i 's/^max_browsers=.*/max_browsers=5/' "$target/settings.conf"
+(cd "$work" && playwright-cli open https://example.com > /dev/null)
+pgrep -f "$target/.browsers/" > /dev/null || die "the setup.sh of 0.1.0 opened no browser"
+sudo lanting pack install "$archive" --unsigned-ok --yes
+grep -qx 'max_browsers=5' "$target/settings.conf" || die "the settings were not kept"
+! pgrep -f "$target/.browsers/" || die "the browser that was open was left open"
+[ ! -e "$target/.browsers" ] || die ".browsers was left"
+[ -L "$target/node_modules" ] || die "node_modules was left"
+browse "took over an install of setup.sh: settings kept, opens a page"
+remove "removed what it took over"
+[ -e /opt/lanting/node ] || die "/opt/lanting/node, which is not the pack's, was removed"

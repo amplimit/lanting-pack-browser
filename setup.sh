@@ -20,6 +20,8 @@
 #
 # Versions are pinned here and in runtime/package-lock.json. Node.js is
 # checked against its SHA-256, the npm packages against the lock file.
+# Chromium and ffmpeg are not checked beyond HTTPS: Playwright downloads
+# them from its own servers and publishes no checksums.
 
 set -euo pipefail
 
@@ -35,6 +37,9 @@ COMMAND=/usr/local/bin/playwright-cli
 NEEDED_MB=1500
 WORK=""
 
+# shellcheck source=browsers.sh
+. "$PACK_DIR/browsers.sh"
+
 log() { printf '[browser] %s\n' "$*"; }
 err() { printf '[browser] %s\n' "$*" >&2; }
 cleanup() { if [ -n "$WORK" ]; then rm -rf "$WORK"; fi; }
@@ -49,7 +54,7 @@ quietly() {
 }
 
 check_host() {
-    local tool available
+    local tool
     if [ "$(id -u)" -ne 0 ]; then
         err "run it as root: sudo lanting pack install browser"
         exit 1
@@ -73,6 +78,10 @@ check_host() {
         fi
     fi
     mkdir -p "$TARGET"
+}
+
+check_space() {
+    local available
     available="$(df -Pm "$TARGET" | awk 'NR == 2 {print $4}')"
     if [ "$available" -lt "$NEEDED_MB" ]; then
         err "$available MB free in $TARGET; the install needs $NEEDED_MB MB"
@@ -111,8 +120,22 @@ install_libraries() {
         return
     fi
     log "installing Chromium's system libraries and fonts with apt-get"
-    quietly env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1 \
-        "$node" "$playwright" install-deps chromium-headless-shell
+    # Another apt or dpkg (unattended-upgrades, say) is waited for, five
+    # minutes at most: apt-get install waits for its lock by this option,
+    # which holds for this run only; apt-get update has none for its own.
+    echo 'DPkg::Lock::Timeout "300";' > "$WORK/apt.conf"
+    for _ in $(seq 30); do
+        if env APT_CONFIG="$WORK/apt.conf" DEBIAN_FRONTEND=noninteractive \
+            NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1 \
+            "$node" "$playwright" install-deps chromium-headless-shell > "$WORK/log" 2>&1; then
+            return
+        fi
+        grep -q 'Could not get lock /var/lib/apt/lists/lock' "$WORK/log" || break
+        sleep 10
+    done
+    tail -n 40 "$WORK/log" >&2
+    err "Chromium's system libraries could not be installed (apt-get's output is above)"
+    return 1
 }
 
 # Makes the runtime in $1, an empty directory.
@@ -147,30 +170,12 @@ make_runtime() {
     chmod -R u=rwX,go=rX "$runtime"
 }
 
-# Closes the browsers that run from the directory $1, which are those agents
-# have open, and removes it. @playwright/cli finds a session by the path it
-# is itself installed at, so no command of another runtime reaches them:
-# left open they would keep their memory and count towards max_browsers
-# until they time out.
+# Removes the directory $1 of an earlier runtime, its browsers closed.
+# @playwright/cli finds a session by the path it is itself installed at, so
+# no command of another runtime reaches them: left open they would keep
+# their memory and count towards max_browsers until they time out.
 retire() {
-    local files=() exe file pids=()
-    mapfile -t files < <(find "$1" -type f \( -path '*/node/bin/node' -o -name chrome-headless-shell \))
-    for exe in /proc/[0-9]*/exe; do
-        for file in "${files[@]}"; do
-            if [ "$exe" -ef "$file" ]; then
-                pids+=("$(basename "$(dirname "$exe")")")
-            fi
-        done
-    done
-    if [ "${#pids[@]}" -gt 0 ]; then
-        log "closing the browsers open on the version before"
-        kill "${pids[@]}" 2> /dev/null || true
-        for _ in $(seq 50); do
-            kill -0 "${pids[@]}" 2> /dev/null || break
-            sleep 0.1
-        done
-        kill -KILL "${pids[@]}" 2> /dev/null || true
-    fi
+    close_browsers "$1"
     rm -rf "$1"
 }
 
@@ -220,13 +225,14 @@ main() {
     trap 'exit 143' TERM
     WORK="$(mktemp -d "$TARGET/.work.XXXXXX")"
     mkdir -p "$WORK/tmp" "$TARGET/runtime"
-    export TMPDIR="$WORK/tmp"
+    export TMPDIR="$WORK/tmp" NO_UPDATE_NOTIFIER=1
 
     version="$( (echo "$node_sha256"; cat "$PACK_DIR/runtime/package-lock.json") | sha256sum | cut -c 1-12)"
     runtime="$TARGET/runtime/$version"
     if [ -d "$runtime" ] && browser_runs "$runtime"; then
         log "Node.js $NODE_VERSION, @playwright/cli and Chromium are installed already"
     else
+        check_space
         mkdir "$WORK/runtime"
         make_runtime "$WORK/runtime"
         install_libraries "$WORK/runtime"
@@ -249,16 +255,19 @@ main() {
     place "$WORK/cli.config.json" "$TARGET/cli.config.json" 0644
     point "runtime/$version" "$TARGET/current"
     place "$PACK_DIR/launcher.sh" "$TARGET/playwright-cli" 0755
-    # Up to 0.1.0, setup.sh installed right in $TARGET.
+    # Up to 0.1.0, setup.sh installed right in $TARGET. Each of its files is
+    # seen to on its own, so a run after one that was stopped here goes on.
     if [ -d "$TARGET/node_modules" ] && [ ! -L "$TARGET/node_modules" ]; then
         mv -T "$TARGET/node_modules" "$WORK/node_modules"
-        retire "$TARGET/.browsers"
-        rm -f "$TARGET/package.json" "$TARGET/package-lock.json"
         log "took over the install made by setup.sh of 0.1.0"
         if [ -e /opt/lanting/node ]; then
             log "/opt/lanting/node, which that setup.sh made, is not used by this pack any more: it is left for whatever else uses it"
         fi
     fi
+    if [ -d "$TARGET/.browsers" ]; then
+        retire "$TARGET/.browsers"
+    fi
+    rm -f "$TARGET/package.json" "$TARGET/package-lock.json"
     point current/node_modules "$TARGET/node_modules"
     point "$TARGET/playwright-cli" "$COMMAND"
 

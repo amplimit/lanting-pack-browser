@@ -3,8 +3,8 @@ name: release
 # Builds the pack's archive, signs it and publishes it to a GitHub Release,
 # where `lanting pack install browser` finds it.
 #
-# Trigger: push a tag like `v0.2.0`. `workflow_dispatch` only builds and
-# tests; it publishes nothing.
+# Trigger: push a tag like `v0.2.0`. `workflow_dispatch` builds, tests and
+# signs the same way, to try the key before a tag, and publishes nothing.
 
 on:
   push:
@@ -35,9 +35,8 @@ jobs:
       contents: read
 
   release:
-    name: publish to release
+    name: sign and publish
     needs: ci
-    if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -67,21 +66,22 @@ jobs:
           sudo apt-get install -y -qq minisign
           umask 077
           key="$RUNNER_TEMP/minisign.key"
-          public="$RUNNER_TEMP/minisign.pub"
           trap 'rm -f "$key"' EXIT
           printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key"
           for archive in dist/*.tar.gz; do
             printf '%s\n' "$MINISIGN_PASSWORD" \
               | minisign -S -s "$key" -m "$archive" -t "$(basename "$archive") $GITHUB_REF_NAME"
           done
-          # What was signed verifies with the key's public half.
-          printf '%s\n' "$MINISIGN_PASSWORD" | minisign -R -s "$key" -p "$public"
+          # With the public key Lanting trusts (crates/lanting-cli/src/
+          # signature.rs), not one made from the secret: another key would
+          # sign a release that no Lanting installs.
           for archive in dist/*.tar.gz; do
-            minisign -V -p "$public" -m "$archive"
+            minisign -V -P RWS7a4//iMzKWzKTcFT0tsbU95UnmhjCdfdRahu5Yd/H3VOZJ1et6yEG -m "$archive"
           done
           ls -l dist
 
       - name: create the release, or upload to the one that exists
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
