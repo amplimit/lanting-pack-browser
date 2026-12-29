@@ -1,203 +1,282 @@
 #!/usr/bin/env bash
 #
-# lanting-pack-browser — host installer
+# lanting-pack-browser — the installer `lanting pack` runs, as root
 #
-# Installs Node.js, @playwright/cli and Playwright's Chromium build into
-# /opt/lanting/ once on the host. All lanting agents on the host share the
-# install — no per-agent download. Idempotent: re-running installs the
-# pinned version in place.
+# Installs into /opt/lanting/playwright-cli, once for all agents on the host:
+#   runtime/<version>  Node.js, @playwright/cli and Playwright's Chromium
+#                      (headless shell) and ffmpeg
+#   current            a link to the runtime in use
+#   playwright-cli     the launcher (launcher.sh), linked from /usr/local/bin
+#   cli.config.json    the config the launcher gives @playwright/cli
+#   settings.conf      the operator's settings, written only when absent
+#   node_modules       a link into current: where SKILL.md says the CLI's
+#                      own documentation is
 #
-# Tested on Debian 12 / Ubuntu 24.04. Other distros: read the comments in
-# install_node.
+# A runtime is made aside, run once, and only then switched to, so an
+# install that fails (no network, a full disk) leaves the one before
+# working. The directory itself stays the same across updates: agents that
+# are running have it mounted and use the new runtime from their next
+# command. The browsers they have open on the runtime before are closed.
+#
+# Versions are pinned here and in runtime/package-lock.json. Node.js is
+# checked against its SHA-256, the npm packages against the lock file.
+# Chromium and ffmpeg are not checked beyond HTTPS: Playwright downloads
+# them from its own servers and publishes no checksums.
 
 set -euo pipefail
 
-PREFIX="${LANTING_PACK_PREFIX:-/opt/lanting}"
-NODE_VERSION="${LANTING_NODE_VERSION:-22}"   # LTS-current
-# An exact version: @playwright/cli pins its playwright-core, and that pins
-# the Chromium build. Raise it only after `playwright-cli open` works with
-# the new version inside an agent.
-PLAYWRIGHT_CLI_VERSION="${LANTING_PLAYWRIGHT_CLI_VERSION:-0.1.27}"
+# From https://nodejs.org/dist/v24.24.0/SHASUMS256.txt.
+NODE_VERSION=24.24.0
+NODE_SHA256_X64=dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937
+NODE_SHA256_ARM64=b6f6681e3560e4d61ffbcd6686e25640624276f4b6b28015647bbeee0fb9a5a8
+
 PACK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TARGET=/opt/lanting/playwright-cli
+COMMAND=/usr/local/bin/playwright-cli
+# Room for the downloads and a runtime beside the one in use.
+NEEDED_MB=1500
+WORK=""
 
-log() { printf '\033[1;36m[pack]\033[0m %s\n' "$*"; }
-err() { printf '\033[1;31m[pack]\033[0m %s\n' "$*" >&2; }
+# shellcheck source=browsers.sh
+. "$PACK_DIR/browsers.sh"
 
-require_root() {
+log() { printf '[browser] %s\n' "$*"; }
+err() { printf '[browser] %s\n' "$*" >&2; }
+cleanup() { if [ -n "$WORK" ]; then rm -rf "$WORK"; fi; }
+
+# Runs a command quietly; its output is shown when it fails.
+quietly() {
+    if ! "$@" > "$WORK/log" 2>&1; then
+        tail -n 40 "$WORK/log" >&2
+        err "failed: $*"
+        return 1
+    fi
+}
+
+check_host() {
+    local tool
     if [ "$(id -u)" -ne 0 ]; then
-        err "this script writes under $PREFIX — re-run with sudo, or set LANTING_PACK_PREFIX to a writable path"
+        err "run it as root: sudo lanting pack install browser"
+        exit 1
+    fi
+    for tool in curl tar gzip sha256sum timeout; do
+        if ! command -v "$tool" > /dev/null; then
+            err "$tool is missing: install it first"
+            exit 1
+        fi
+    done
+    case "$(uname -m)" in
+        x86_64) node_arch=x64 node_sha256="$NODE_SHA256_X64" ;;
+        aarch64 | arm64) node_arch=arm64 node_sha256="$NODE_SHA256_ARM64" ;;
+        *) err "no Node.js and Chromium for $(uname -m): x86_64 and aarch64 only"; exit 1 ;;
+    esac
+    # Agents would run whatever is there instead of the launcher.
+    if [ -e "$COMMAND" ] || [ -L "$COMMAND" ]; then
+        if [ "$(readlink "$COMMAND")" != "$TARGET/playwright-cli" ]; then
+            err "$COMMAND is not this pack's: move it away first"
+            exit 1
+        fi
+    fi
+    mkdir -p "$TARGET"
+}
+
+check_space() {
+    local available
+    available="$(df -Pm "$TARGET" | awk 'NR == 2 {print $4}')"
+    if [ "$available" -lt "$NEEDED_MB" ]; then
+        err "$available MB free in $TARGET; the install needs $NEEDED_MB MB"
         exit 1
     fi
 }
 
-install_node() {
-    if command -v node >/dev/null 2>&1; then
-        local installed_major
-        installed_major=$(node -v | sed 's/^v//' | cut -d. -f1)
-        if [ "$installed_major" -ge "$NODE_VERSION" ]; then
-            log "node $(node -v) already on PATH (≥ $NODE_VERSION) — skipping"
-            mkdir -p "$PREFIX/node/bin"
-            ln -sf "$(command -v node)" "$PREFIX/node/bin/node"
-            ln -sf "$(command -v npm)"  "$PREFIX/node/bin/npm"
-            ln -sf "$(command -v npx)"  "$PREFIX/node/bin/npx"
+# Whether the Chromium of the runtime $1 starts on this host and shows a page.
+browser_runs() {
+    local shell
+    shell="$(find "$1/browsers" -type f -name 'chrome-headless-shell' 2> /dev/null | head -n 1)"
+    [ -n "$shell" ] || { err "no Chromium in $1"; return 1; }
+    timeout 60 "$shell" --headless --no-sandbox --disable-gpu --user-data-dir="$WORK/profile" \
+        --dump-dom 'data:text/html,<title>ready</title>' > "$WORK/page" 2> "$WORK/log" \
+        && grep -q '<title>ready</title>' "$WORK/page"
+}
+
+# The system libraries and fonts Chromium needs, with apt-get and only when
+# one is missing. needrestart, where the host has it, restarts no service.
+install_libraries() {
+    local node="$1/node/bin/node" playwright="$1/node_modules/playwright-core/cli.js" package missing=()
+    if ! command -v apt-get > /dev/null; then
+        log "no apt-get on this host: Chromium's system libraries are not installed"
+        return
+    fi
+    if "$node" "$playwright" install-deps --dry-run chromium-headless-shell > "$WORK/log" 2>&1; then
+        return
+    fi
+    # The dry run lists what apt would install or upgrade.
+    while read -r package; do
+        if [ "$(dpkg-query -W -f='${Status}' "$package" 2> /dev/null)" != 'install ok installed' ]; then
+            missing+=("$package")
+        fi
+    done < <(sed -n 's/^  \([a-z0-9][a-z0-9.+-]*\)$/\1/p' "$WORK/log")
+    if grep -q '^Missing system dependencies' "$WORK/log" && [ "${#missing[@]}" -eq 0 ]; then
+        return
+    fi
+    log "installing Chromium's system libraries and fonts with apt-get"
+    # Another apt or dpkg (unattended-upgrades, say) is waited for, five
+    # minutes at most: apt-get install waits for its lock by this option,
+    # which holds for this run only; apt-get update has none for its own.
+    echo 'DPkg::Lock::Timeout "300";' > "$WORK/apt.conf"
+    for _ in $(seq 30); do
+        if env APT_CONFIG="$WORK/apt.conf" DEBIAN_FRONTEND=noninteractive \
+            NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1 \
+            "$node" "$playwright" install-deps chromium-headless-shell > "$WORK/log" 2>&1; then
             return
         fi
-        log "node $(node -v) is older than $NODE_VERSION; installing newer in $PREFIX/node"
-    else
-        log "node not on PATH; installing in $PREFIX/node"
+        grep -q 'Could not get lock /var/lib/apt/lists/lock' "$WORK/log" || break
+        sleep 10
+    done
+    tail -n 40 "$WORK/log" >&2
+    err "Chromium's system libraries could not be installed (apt-get's output is above)"
+    return 1
+}
+
+# Makes the runtime in $1, an empty directory.
+make_runtime() {
+    local runtime="$1" name="node-v$NODE_VERSION-linux-$node_arch"
+    local url="https://nodejs.org/dist/v$NODE_VERSION/$name.tar.gz"
+    log "downloading Node.js $NODE_VERSION"
+    curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 20 \
+        "$url" -o "$WORK/node.tar.gz"
+    if ! echo "$node_sha256  $WORK/node.tar.gz" | sha256sum -c --status; then
+        err "$url is not the file this pack was made with (SHA-256 $node_sha256)"
+        return 1
     fi
+    tar -xzf "$WORK/node.tar.gz" -C "$WORK" --no-same-owner
+    rm "$WORK/node.tar.gz"
 
-    # Tarball install — keeps lanting-pack-browser self-contained, no nodesource repo gunk.
-    local arch url tmp
-    arch="$(uname -m)"
-    case "$arch" in
-        x86_64) arch=x64 ;;
-        aarch64|arm64) arch=arm64 ;;
-        *) err "unsupported arch: $arch"; exit 4 ;;
-    esac
-    # Resolve "current LTS in series N" — request the well-known latest-vN url
-    url="https://nodejs.org/dist/latest-v${NODE_VERSION}.x/$(curl -fsSL "https://nodejs.org/dist/latest-v${NODE_VERSION}.x/" \
-        | grep -oE "node-v[0-9.]+-linux-${arch}.tar.xz" | head -1)"
-    if [ -z "${url%*/}" ]; then
-        err "couldn't resolve Node tarball URL — check your network or set LANTING_NODE_VERSION"
-        exit 4
-    fi
-    tmp="$(mktemp -d)"
-    log "fetching $url"
-    curl -fsSL "$url" -o "$tmp/node.tar.xz"
-    rm -rf "$PREFIX/node"
-    mkdir -p "$PREFIX/node"
-    tar -xJf "$tmp/node.tar.xz" -C "$PREFIX/node" --strip-components=1
-    rm -rf "$tmp"
-    log "node $("$PREFIX/node/bin/node" -v) installed at $PREFIX/node"
+    log "installing @playwright/cli"
+    cp "$PACK_DIR/runtime/package.json" "$PACK_DIR/runtime/package-lock.json" "$runtime/"
+    (
+        cd "$runtime"
+        PATH="$WORK/$name/bin:$PATH" quietly npm ci --omit=dev --ignore-scripts \
+            --no-fund --no-audit --cache "$WORK/npm"
+    )
+    # npm is not needed any more: only node itself is kept.
+    install -D -m 0755 "$WORK/$name/bin/node" "$runtime/node/bin/node"
+    install -m 0644 "$WORK/$name/LICENSE" "$runtime/node/LICENSE"
+
+    log "downloading Chromium"
+    quietly env PLAYWRIGHT_BROWSERS_PATH="$runtime/browsers" \
+        "$runtime/node/bin/node" "$runtime/node_modules/@playwright/cli/playwright-cli.js" \
+        install-browser --only-shell chromium
+    chmod -R u=rwX,go=rX "$runtime"
 }
 
-installed_browsers() {
-    find "$PREFIX/playwright-cli/.browsers" -mindepth 1 -maxdepth 1 -type d -printf '%f ' 2>/dev/null || true
+# Removes the directory $1 of an earlier runtime, its browsers closed.
+# @playwright/cli finds a session by the path it is itself installed at, so
+# no command of another runtime reaches them: left open they would keep
+# their memory and count towards max_browsers until they time out.
+retire() {
+    close_browsers "$1"
+    rm -rf "$1"
 }
 
-install_playwright_cli() {
-    log "installing @playwright/cli ($PLAYWRIGHT_CLI_VERSION) into $PREFIX/playwright-cli"
-    mkdir -p "$PREFIX/playwright-cli"
-    cd "$PREFIX/playwright-cli"
-    cat > package.json <<JSON
-{
-  "name": "lanting-pack-browser-runtime",
-  "private": true,
-  "dependencies": {
-    "@playwright/cli": "$PLAYWRIGHT_CLI_VERSION"
-  }
+# Puts the file $1 at $2, mode $3, in one rename.
+place() {
+    install -m "$3" "$1" "$WORK/placed"
+    mv -T "$WORK/placed" "$2"
 }
-JSON
-    # npm starts with `#!/usr/bin/env node`: the node just installed in
-    # $PREFIX/node is not on PATH on a host that had none.
-    PATH="$PREFIX/node/bin:$PATH" "$PREFIX/node/bin/npm" install --omit=dev --no-fund --no-audit --silent
 
-    # Without a config, @playwright/cli opens the "chrome" channel
-    # (/opt/google/chrome), which this pack does not install. This config
-    # names Playwright's own Chromium build instead.
-    cat > "$PREFIX/playwright-cli/cli.config.json" <<'JSON'
+# Points the link $2 at $1 in one rename.
+point() {
+    ln -s "$1" "$WORK/link"
+    mv -T "$WORK/link" "$2"
+}
+
+write_defaults() {
+    cat > "$WORK/cli.config.json" <<'JSON'
 {
   "browser": {
     "browserName": "chromium"
   }
 }
 JSON
-
-    # The operator's settings, read by the launcher on every command.
-    # Written only when absent: re-running setup.sh keeps the operator's
-    # edits. Mode 0644 whatever root's umask, as the agents read it under
-    # their own uid; the launcher warns when it cannot.
-    if [ ! -e "$PREFIX/playwright-cli/settings.conf" ]; then
-        cat > "$PREFIX/playwright-cli/settings.conf" <<'CONF'
-# lanting-pack-browser settings. The playwright-cli launcher reads this
-# file on every command, so an edit applies to the next command, with no
-# restart. Only these keys with a whole number count; other lines are
-# ignored, and a key that is missing takes its default.
+    cat > "$WORK/settings.conf" <<'CONF'
+# lanting-pack-browser settings, for all agents on this host: set them on
+# the dashboard's packs page or here. The launcher reads this file on every
+# command, so an edit applies to the next command, with no restart. Only
+# these keys with a whole number count; other lines are ignored, and a key
+# that is missing takes its default.
 
 # Browsers one agent may run at once; 0: no limit.
 max_browsers=2
-# Close a browser left idle this long (minutes); 0: never; at most 35791
-# (about 24.8 days), a larger value reads as 35791.
+# Minutes without a command after which a browser closes; 0: never; at most
+# 35791 (about 24.8 days), a larger value reads as 35791.
 idle_minutes=10
 CONF
-        chmod 0644 "$PREFIX/playwright-cli/settings.conf"
-        log "wrote $PREFIX/playwright-cli/settings.conf"
-    else
-        log "kept $PREFIX/playwright-cli/settings.conf"
-    fi
-
-    # The launcher (launcher.sh in this repo, which says what it sets up):
-    # runs @playwright/cli with the node in $PREFIX/node, a session per
-    # chat, the idle timeout and the cap on browsers from settings.conf.
-    install -m 0755 "$PACK_DIR/launcher.sh" "$PREFIX/playwright-cli/playwright-cli"
-
-    # playwright-cli runs the browser headless, and Playwright drives
-    # chromium-headless-shell for headless Chromium, so the full Chromium
-    # build is not installed. --with-deps installs the system libraries it
-    # needs (libnss3, libgbm1, ...) with apt-get; on hosts without apt-get,
-    # install them yourself and set LANTING_PACK_SKIP_DEPS=1.
-    local deps=(--with-deps)
-    if [ "${LANTING_PACK_SKIP_DEPS:-0}" = 1 ]; then
-        deps=()
-        log "installing chromium-headless-shell and ffmpeg (system libraries skipped)"
-    else
-        log "installing chromium-headless-shell, ffmpeg and their system libraries"
-    fi
-    "$PREFIX/playwright-cli/playwright-cli" install-browser "${deps[@]}" --only-shell chromium >/dev/null
-    log "installed under $PREFIX/playwright-cli/.browsers: $(installed_browsers)"
-
-    # Put the launcher on PATH. Agents see /usr/local/bin, but the link
-    # points into $PREFIX/playwright-cli, so the gateway config still has
-    # to mount $PREFIX/playwright-cli and $PREFIX/node (README step 2).
-    ln -sf "$PREFIX/playwright-cli/playwright-cli" /usr/local/bin/playwright-cli
-    log "symlinked $PREFIX/playwright-cli/playwright-cli → /usr/local/bin/playwright-cli"
-}
-
-verify() {
-    log "verifying"
-    local node_v cli_version
-    node_v="$("$PREFIX/node/bin/node" -v)"
-    cli_version="$("$PREFIX/playwright-cli/playwright-cli" --version 2>&1 | head -1 || true)"
-    log "  node:           $node_v"
-    log "  playwright-cli: ${cli_version:-(no output — check install)}"
-    log "  browsers:       $(installed_browsers)"
-    log "  settings:       $PREFIX/playwright-cli/settings.conf"
-
-    cat <<NEXT
-
-Done. Next, as in the README:
-
-1. Add the [[extra_mounts]] for $PREFIX/node and $PREFIX/playwright-cli,
-   the /dev/shm tmpfs and the seccomp names to the gateway config, then
-   restart the gateway.
-
-2. For each agent that should use the browser, as root (this path is the
-   default workspace_root under Lanting's systemd unit):
-
-  WS=/root/.local/share/lanting/agents/<agent-id>/workspace
-  mkdir -p "\$WS/skills/browser"
-  cp "$PACK_DIR/SKILL.md" "\$WS/skills/browser/SKILL.md"
-  chown -R --reference="\$WS" "\$WS/skills/browser"
-  lanting agent stop <agent-id> && lanting agent start <agent-id>
-
-Then in a webchat, ask the agent to use a browser for a page web_fetch can't
-read. The agent's LLM picks up the SKILL.md from its workspace at session
-start and knows what to do.
-NEXT
 }
 
 main() {
-    require_root
-    log "lanting-pack-browser setup → $PREFIX"
-    install_node
-    # @playwright/cli's `install-browser chromium` step (run inside
-    # install_playwright_cli) downloads Playwright's vendored
-    # chromium-headless-shell — that's what the CLI actually drives.
-    # No system Chromium needed; pulling apt's chromium on Ubuntu 24+
-    # gets a snap-shim that doesn't work in agent namespaces anyway.
-    install_playwright_cli
-    verify
+    local node_arch="" node_sha256="" version runtime old
+    umask 022
+    check_host
+    # What a run that was killed left.
+    rm -rf "$TARGET"/.work.*
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    WORK="$(mktemp -d "$TARGET/.work.XXXXXX")"
+    mkdir -p "$WORK/tmp" "$TARGET/runtime"
+    export TMPDIR="$WORK/tmp" NO_UPDATE_NOTIFIER=1
+
+    version="$( (echo "$node_sha256"; cat "$PACK_DIR/runtime/package-lock.json") | sha256sum | cut -c 1-12)"
+    runtime="$TARGET/runtime/$version"
+    if [ -d "$runtime" ] && browser_runs "$runtime"; then
+        log "Node.js $NODE_VERSION, @playwright/cli and Chromium are installed already"
+    else
+        check_space
+        mkdir "$WORK/runtime"
+        make_runtime "$WORK/runtime"
+        install_libraries "$WORK/runtime"
+        if ! browser_runs "$WORK/runtime"; then
+            cat "$WORK/log" >&2
+            err "Chromium does not start on this host (its output is above)"
+            exit 1
+        fi
+        # One that is there does not run.
+        rm -rf "$runtime"
+        mv -T "$WORK/runtime" "$runtime"
+    fi
+
+    # Nothing in use was changed up to here; from here on nothing is
+    # downloaded.
+    write_defaults
+    if [ ! -e "$TARGET/settings.conf" ]; then
+        place "$WORK/settings.conf" "$TARGET/settings.conf" 0644
+    fi
+    place "$WORK/cli.config.json" "$TARGET/cli.config.json" 0644
+    point "runtime/$version" "$TARGET/current"
+    place "$PACK_DIR/launcher.sh" "$TARGET/playwright-cli" 0755
+    # Up to 0.1.0, setup.sh installed right in $TARGET. Each of its files is
+    # seen to on its own, so a run after one that was stopped here goes on.
+    if [ -d "$TARGET/node_modules" ] && [ ! -L "$TARGET/node_modules" ]; then
+        mv -T "$TARGET/node_modules" "$WORK/node_modules"
+        log "took over the install made by setup.sh of 0.1.0"
+        if [ -e /opt/lanting/node ]; then
+            log "/opt/lanting/node, which that setup.sh made, is not used by this pack any more: it is left for whatever else uses it"
+        fi
+    fi
+    if [ -d "$TARGET/.browsers" ]; then
+        retire "$TARGET/.browsers"
+    fi
+    rm -f "$TARGET/package.json" "$TARGET/package-lock.json"
+    point current/node_modules "$TARGET/node_modules"
+    point "$TARGET/playwright-cli" "$COMMAND"
+
+    for old in "$TARGET"/runtime/*; do
+        if [ "$old" != "$runtime" ]; then
+            retire "$old"
+        fi
+    done
+    log "installed: playwright-cli $("$TARGET/playwright-cli" --version) in $TARGET"
 }
 
-main "$@"
+main

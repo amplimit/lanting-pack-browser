@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: scripts and launcher
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: shellcheck -x *.sh test/*.sh
+      - name: SKILL.md has the version of pack.toml
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' pack.toml)"
+          skill="$(sed -n 's/^    pack_version: "\(.*\)"$/\1/p' SKILL.md)"
+          echo "pack.toml: $version, SKILL.md: $skill"
+          [ -n "$version" ] && [ "$version" = "$skill" ]
+      - name: launcher test
+        run: bash test/launcher.sh
+
+  archive:
+    name: archive
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: build
+        # Named as `lanting pack install browser` looks for it.
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' pack.toml)"
+          name="lanting-pack-browser-$version"
+          mkdir dist
+          git archive --prefix="$name/" -o "dist/$name.tar.gz" HEAD
+          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+          tar -tzf "dist/$name.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive
+          path: dist/*
+          if-no-files-found: error
+
+  install:
+    # With the Lanting that pack.toml asks for, which also validates the
+    # manifest: install, open a page, update, remove, and take over an
+    # install of the setup.sh before `lanting pack`.
+    name: lanting pack install
+    needs: archive
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: 4c4ed1aac297e0a520dd7872542cb0fb2039a93a
+          path: earlier
+      - uses: actions/download-artifact@v4
+        with:
+          name: archive
+          path: dist
+      - name: install Lanting's command
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(sed -n 's/^lanting = "\(.*\)"$/\1/p' pack.toml)"
+          asset=lanting-x86_64-unknown-linux-musl.tar.gz
+          mkdir "$RUNNER_TEMP/lanting"
+          cd "$RUNNER_TEMP/lanting"
+          gh release download "v$version" -R amplimit/lanting -p "$asset" -p "$asset.sha256"
+          sha256sum -c "$asset.sha256"
+          tar -xzf "$asset"
+          sudo install -m 0755 "$(find . -type f -name lanting | head -n 1)" /usr/local/bin/lanting
+      - name: install, use, update, remove and take over
+        run: bash test/install.sh dist/lanting-pack-browser-*.tar.gz earlier

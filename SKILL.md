@@ -5,10 +5,10 @@ metadata:
   lanting:
     source: pack
     pack: lanting-pack-browser
-    pack_version: "0.1.0"
+    pack_version: "0.2.0"
   requires:
     bins: [playwright-cli]
-    install: "see https://github.com/amplimit/lanting-pack-browser"
+    install: "sudo lanting pack install browser, on the host"
 ---
 
 # Browser automation (lanting-pack-browser)
@@ -144,13 +144,13 @@ has a `.playwright/cli.config.json`, that config replaces the pack's: put
 
 | Error                                              | Likely cause                                | Fix |
 |----------------------------------------------------|---------------------------------------------|-----|
-| `playwright-cli: command not found`                | Pack isn't installed on this host          | Tell the user to run lanting-pack-browser's `setup.sh` |
-| `Chromium distribution 'chrome' is not found at /opt/google/chrome/chrome` | `open` ran without the pack's config: your own `--config` or `.playwright/cli.config.json` lacks `browserName`, you passed `--browser chrome`, or the install predates the config | Fix or drop your config and `--browser`; otherwise tell the user to re-run lanting-pack-browser's `setup.sh` |
-| `Host system is missing dependencies to run browsers` | Chromium's system libraries are not installed on the host | Tell the user to re-run lanting-pack-browser's `setup.sh` without `LANTING_PACK_SKIP_DEPS` |
-| `Browser closed unexpectedly` immediately on open  | No `/dev/shm` in the agent namespace, the agent's memory limit, or `"chromiumSandbox": true` in a config (Chromium refuses its sandbox as root) | Tell the user: the pack's README step 2 covers `/dev/shm` and the memory limit |
+| `playwright-cli: command not found`                | The pack isn't installed on this host, or you started before it was | Tell the user: the operator runs `sudo lanting pack install browser` on the host, then restarts you |
+| `Chromium distribution 'chrome' is not found at /opt/google/chrome/chrome` | `open` ran without the pack's config: your own `--config` or `.playwright/cli.config.json` lacks `browserName`, or you passed `--browser chrome` | Fix or drop your config and `--browser` |
+| `Host system is missing dependencies to run browsers` | Chromium's system libraries are not installed on the host | Tell the user: the operator installs the libraries the message lists on the host |
+| `Browser closed unexpectedly` immediately on open  | No `/dev/shm` in the agent namespace, the agent's memory limit, or `"chromiumSandbox": true` in a config (Chromium refuses its sandbox as root) | Drop `chromiumSandbox`; otherwise tell the user: the operator checks that the browser pack is enabled for you and raises your memory limit |
 | `playwright-cli: did not open browser session '...': this agent already runs N browsers at once` | Your chats have as many browsers open as the operator allows | Close one of yours you no longer need, or wait and retry (see "One browser per chat") |
-| `Browser '...' is not open` after it worked earlier | It closed itself after the idle timeout, or you closed it | `open` again (log in again, or `state-load` a saved state) |
-| `Executable doesn't exist at .../chromium...`      | You passed `--headed` (only the headless build is installed), `setup.sh`'s `install-browser` step didn't finish, or `PLAYWRIGHT_BROWSERS_PATH` points elsewhere | Drop `--headed`; otherwise tell the user to re-run setup.sh with PLAYWRIGHT_BROWSERS_PATH unset |
+| `Browser '...' is not open` after it worked earlier | It closed itself after the idle timeout, you closed it, or the pack was updated | `open` again (log in again, or `state-load` a saved state) |
+| `Executable doesn't exist at .../chromium...`      | You passed `--headed` (only the headless build is installed), or `PLAYWRIGHT_BROWSERS_PATH` is set | Drop `--headed` and unset `PLAYWRIGHT_BROWSERS_PATH` |
 
 For everything else, the canonical SKILL.md's error table covers more.
 
