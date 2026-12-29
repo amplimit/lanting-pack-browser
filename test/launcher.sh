@@ -3,7 +3,7 @@
 # Tests of launcher.sh: settings, a session per chat, the idle timeout,
 # the cap on browsers and concurrent opens. Run: bash test/launcher.sh
 #
-# The launcher runs from a copy in a temporary $PREFIX whose node is a
+# The launcher runs from a copy in a temporary directory whose node is a
 # stand-in: it runs the launcher's inline script with a real node and
 # @playwright/cli, so sessions are counted by the CLI's own code, and it
 # stands in for the CLI, writing down the session, idle timeout and
@@ -11,11 +11,11 @@
 # a listening socket, as a browser daemon leaves.
 #
 # Needs bash, flock(1) and /proc, and:
-# - a real node: $NODE, else /opt/lanting/node/bin/node, else node on PATH;
+# - a real node: $NODE, else the pack's, else node on PATH;
 # - @playwright/cli: $PLAYWRIGHT_CLI_DIR, a directory holding
 #   node_modules/@playwright/cli, else /opt/lanting/playwright-cli (what
-#   setup.sh installs), else npm installs the version setup.sh pins into
-#   the temporary directory (needs npm and the network).
+#   setup.sh installs), else npm installs what runtime/package-lock.json
+#   pins into the temporary directory (needs npm and the network).
 #
 # The checks are strings eval'd by check(), so they are single-quoted.
 # shellcheck disable=SC2016,SC2034
@@ -26,8 +26,8 @@ repo="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 
 if [ -n "${NODE:-}" ]; then
     real_node="$NODE"
-elif [ -x /opt/lanting/node/bin/node ]; then
-    real_node=/opt/lanting/node/bin/node
+elif [ -x /opt/lanting/playwright-cli/current/node/bin/node ]; then
+    real_node=/opt/lanting/playwright-cli/current/node/bin/node
 else
     real_node="$(command -v node)" || { echo "test: no node; set NODE" >&2; exit 2; }
 fi
@@ -54,23 +54,25 @@ if [ -n "${PLAYWRIGHT_CLI_DIR:-}" ]; then
 elif [ -d /opt/lanting/playwright-cli/node_modules/@playwright/cli ]; then
     cli_dir=/opt/lanting/playwright-cli
 else
-    version="$(sed -n 's/^PLAYWRIGHT_CLI_VERSION="${LANTING_PLAYWRIGHT_CLI_VERSION:-\(.*\)}"$/\1/p' "$repo/setup.sh")"
     cli_dir="$tmp/cli"
-    echo "test: installing @playwright/cli@$version into $cli_dir"
-    PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install --prefix "$cli_dir" --no-audit --no-fund --silent \
-        "@playwright/cli@$version" > /dev/null || { echo "test: npm install failed" >&2; exit 2; }
+    echo "test: installing @playwright/cli into $cli_dir"
+    mkdir "$cli_dir"
+    cp "$repo/runtime/package.json" "$repo/runtime/package-lock.json" "$cli_dir/"
+    (cd "$cli_dir" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund --silent) > /dev/null || { echo "test: npm install failed" >&2; exit 2; }
 fi
 [ -d "$cli_dir/node_modules/@playwright/cli" ] || { echo "test: no @playwright/cli in $cli_dir" >&2; exit 2; }
 
-prefix="$tmp/prefix"
-mkdir -p "$prefix/node/bin" "$prefix/playwright-cli"
-ln -s "$cli_dir/node_modules" "$prefix/playwright-cli/node_modules"
-cp "$repo/launcher.sh" "$prefix/playwright-cli/playwright-cli"
-chmod +x "$prefix/playwright-cli/playwright-cli"
-launcher="$prefix/playwright-cli/playwright-cli"
-conf="$prefix/playwright-cli/settings.conf"
+# As setup.sh lays it out.
+target="$tmp/playwright-cli"
+mkdir -p "$target/runtime/a/node/bin"
+ln -s "$cli_dir/node_modules" "$target/runtime/a/node_modules"
+ln -s runtime/a "$target/current"
+cp "$repo/launcher.sh" "$target/playwright-cli"
+chmod +x "$target/playwright-cli"
+launcher="$target/playwright-cli"
+conf="$target/settings.conf"
 
-cat > "$prefix/node/bin/node" <<'STUB'
+cat > "$target/runtime/a/node/bin/node" <<'STUB'
 #!/usr/bin/env bash
 # Stand-in for node: the launcher's inline script runs with the real node;
 # anything else is the CLI, written down here.
@@ -103,7 +105,7 @@ if [ "$cmd" = open ]; then
     "$FAKE_DAEMON" "$session"
 fi
 STUB
-chmod +x "$prefix/node/bin/node"
+chmod +x "$target/runtime/a/node/bin/node"
 
 # Makes session $1 live: a session file naming a socket that listens.
 cat > "$tmp/fake-daemon" <<'DAEMON'

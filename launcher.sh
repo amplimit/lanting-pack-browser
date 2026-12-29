@@ -2,12 +2,13 @@
 #
 # lanting-pack-browser — the playwright-cli launcher
 #
-# setup.sh installs this file as $PREFIX/playwright-cli/playwright-cli and
-# links it from /usr/local/bin. It runs @playwright/cli's entry
-# (playwright-cli.js at the package root) with the node installed beside
-# it in $PREFIX/node, after setting up:
+# setup.sh installs this file as /opt/lanting/playwright-cli/playwright-cli
+# and links it from /usr/local/bin. It runs @playwright/cli's entry
+# (playwright-cli.js at the package root) with the node installed with it,
+# both in the runtime that the link `current`, beside this file, points at
+# when the command starts, after setting up:
 #
-# - PLAYWRIGHT_BROWSERS_PATH: the browsers installed next to the cli, not
+# - PLAYWRIGHT_BROWSERS_PATH: the browsers installed with the cli, not
 #   the calling user's $HOME cache.
 # - PLAYWRIGHT_MCP_CONFIG: cli.config.json, which names Playwright's own
 #   Chromium build; `open` and `attach` read it (the browser daemon they
@@ -37,8 +38,9 @@
 set -u
 
 here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
-node="$(dirname "$here")/node/bin/node"
-cli="$here/node_modules/@playwright/cli/playwright-cli.js"
+runtime="$(readlink -f "$here/current")"
+node="$runtime/node/bin/node"
+cli="$runtime/node_modules/@playwright/cli/playwright-cli.js"
 settings="$here/settings.conf"
 place=""
 lock_fd=""
@@ -270,7 +272,7 @@ refuse() {
 
 read_settings
 
-export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-$here/.browsers}"
+export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-$runtime/browsers}"
 export PLAYWRIGHT_MCP_CONFIG="${PLAYWRIGHT_MCP_CONFIG:-$here/cli.config.json}"
 export NO_UPDATE_NOTIFIER="${NO_UPDATE_NOTIFIER:-1}"
 export PLAYWRIGHT_MCP_IDLE_TIMEOUT="${PLAYWRIGHT_MCP_IDLE_TIMEOUT:-$((idle_minutes * 60000))}"

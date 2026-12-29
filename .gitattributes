@@ -1,0 +1,7 @@
+* text=auto eol=lf
+
+# Not in the pack's archive, which `git archive` makes.
+/.gitattributes export-ignore
+/.gitignore export-ignore
+/.github export-ignore
+/test export-ignore
